@@ -1454,6 +1454,7 @@ function createCRM(platform) {
       // Writes inside withLock are all-or-nothing on Sheets: an error discards them,
       // unless the error is marked commit (for example a failed login attempt counter).
       var run = function () {
+        cache = {}; settingsCache = null; // the platform may re-run this after a stale read
         try {
           var ctx = a.pub ? null : authenticate(req.token);
           if (ctx && ctx.user.mustChangePassword && ['auth.changePassword', 'auth.logout', 'app.bootstrap'].indexOf(req.action) < 0) {

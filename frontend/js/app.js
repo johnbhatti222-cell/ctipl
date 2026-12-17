@@ -1,5 +1,5 @@
 // App shell: sign-in, branding, navigation, routing and global search.
-import { state, api, DEMO, setToken, on, resetDemo } from './api.js';
+import { state, api, DEMO, setToken, on, resetDemo, setRefresher, recordReads } from './api.js';
 import { h, clear, toast, errorToast, busy, button, form, closeDrawer, loading, emptyState } from './ui.js';
 import { dashboardView } from './views/dashboard.js';
 import { subscribersView, subscriberDetailView } from './views/subscribers.js';
@@ -176,6 +176,8 @@ function buildShell() {
       button('Sign out', logout, 'ghost')));
   const main = h('main', { class: 'content', id: 'main', tabIndex: -1 });
   shell = { main, nav };
+  wirePrefetch(nav);
+  idleStarted = false; prefetched.clear();
   clear(root, h('div', { class: 'shell' },
     h('aside', { class: 'sidebar' }, brandMark(state.settings), nav, DEMO ? h('p', { class: 'demo-flag' }, 'Demo mode: data is saved in this browser only.') : null),
     h('div', { class: 'scrim-nav', onClick: () => document.body.classList.remove('nav-open') }),
@@ -193,15 +195,24 @@ function initials(n) { return String(n || '?').split(/\s+/).map((p) => p[0]).sli
 
 /* ---------- routing ---------- */
 export function navigate(path) { location.hash = '#/' + path; }
-async function route() {
-  if (!shell) return;
-  closeDrawer();
-  applyBranding(state.settings); // undo any unsaved preview from the settings screen
-  document.body.classList.remove('nav-open');
+let routeSeq = 0;
+let routeKeys = new Set();
+let routing = false;
+function parseHash() {
   const raw = location.hash.replace(/^#\/?/, '') || 'dashboard';
   const [pathPart, query] = raw.split('?');
-  const params = new URLSearchParams(query || '');
-  const parts = pathPart.split('/');
+  return { parts: pathPart.split('/'), params: new URLSearchParams(query || '') };
+}
+async function route(opts = {}) {
+  if (!shell) return;
+  const silent = !!opts.silent;  // a redraw with newer data: keep scroll and focus
+  if (!silent) {
+    closeDrawer();
+    applyBranding(state.settings); // undo any unsaved preview from the settings screen
+    document.body.classList.remove('nav-open');
+  }
+  const { parts, params } = parseHash();
+  const seq = ++routeSeq;
   if (parts[0] === 'print') { clear(shell.main, loading()); return printView(shell.main, parts[1], parts[2]); }
   let r = ROUTES[parts[0]];
   if (!r || !state.can(r.perm)) {
@@ -211,27 +222,91 @@ async function route() {
     return navigate(first.path);
   }
   shell.nav.querySelectorAll('.nav-item').forEach((a) => a.setAttribute('aria-current', a.dataset.path === parts[0] ? 'page' : 'false'));
-  clear(shell.main, loading());
+  // Draw off-screen, then swap in one step: with cached data there is no spinner at all.
+  const stage = h('div', { class: 'stage' });
+  const spin = silent ? null : setTimeout(() => { if (seq === routeSeq) clear(shell.main, loading()); }, 120);
+  const keys = recordReads(true);
+  routing = true;
   try {
-    if (parts[1] && r.detail) await r.detail(shell.main, parts[1], params);
-    else await r.view(shell.main, params);
+    if (parts[1] && r.detail) await r.detail(stage, parts[1], params);
+    else await r.view(stage, params);
   } catch (e) {
-    clear(shell.main, emptyState('This screen could not load.', e.message));
+    clear(stage, emptyState('This screen could not load.', e.message));
   }
-  shell.main.focus({ preventScroll: true });
-  window.scrollTo(0, 0);
+  recordReads(false);
+  routing = false;
+  clearTimeout(spin);
+  if (seq !== routeSeq) return; // the user has already moved on
+  routeKeys = keys;
+  const y = window.scrollY;
+  clear(shell.main, stage);
+  if (silent) window.scrollTo(0, y);
+  else { shell.main.focus({ preventScroll: true }); window.scrollTo(0, 0); idlePrefetch(); }
 }
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => route());
+
+// When the server's answer differs from the copy on screen, redraw quietly,
+// unless the user is typing or has a form open.
+let redrawTimer = null;
+setRefresher((key) => {
+  if (!routeKeys.has(key)) return;
+  clearTimeout(redrawTimer);
+  redrawTimer = setTimeout(() => {
+    const busyNow = document.querySelector('.drawer.open, .modal, dialog[open]') ||
+      (document.activeElement && document.activeElement.matches('input, select, textarea') && shell && shell.main.contains(document.activeElement));
+    if (busyNow || routing || location.hash.startsWith('#/print')) return;
+    route({ silent: true });
+  }, 60);
+});
+
+/* ---------- prefetch: load screens before they are opened ---------- */
+const prefetched = new Map();
+async function prefetchRoute(path) {
+  const r = ROUTES[path];
+  if (!r || !state.can(r.perm) || !shell) return;
+  const last = prefetched.get(path);
+  if (last && Date.now() - last < 20000) return;
+  prefetched.set(path, Date.now());
+  try { await r.view(h('div'), new URLSearchParams()); } catch { /* it will load normally when opened */ }
+}
+let idleStarted = false;
+function idlePrefetch() {
+  if (idleStarted || DEMO) return;
+  idleStarted = true;
+  const paths = NAV.flatMap((g) => g.items).filter((i) => state.can(i.perm)).map((i) => i.path).slice(0, 8);
+  const idle = window.requestIdleCallback || ((f) => setTimeout(f, 400));
+  const next = () => {
+    const p = paths.shift();
+    if (!p || !shell) return;
+    idle(() => (routing ? Promise.resolve() : prefetchRoute(p)).then(() => setTimeout(next, 150)));
+  };
+  setTimeout(next, 800);
+}
+function wirePrefetch(nav) {
+  const go = (e) => { const a = e.target.closest('.nav-item'); if (a) prefetchRoute(a.dataset.path); };
+  nav.addEventListener('mouseover', go);
+  nav.addEventListener('focusin', go);
+  nav.addEventListener('touchstart', go, { passive: true });
+}
 
 /* ---------- start ---------- */
 export async function refreshLookups() { state.lookups = await api('app.lookups'); }
+function useBootstrap(b) {
+  Object.assign(state, { me: b.me, permissions: b.permissions, settings: b.settings, enums: b.enums, lookups: b.lookups, onboardingStages: b.onboardingStages, permissionCatalog: b.permissionCatalog });
+  applyBranding(b.settings);
+}
 async function start() {
   if (!state.token) return showLogin();
   clear(root, h('div', { class: 'boot' }, loading()));
   try {
-    const b = await api('app.bootstrap');
-    Object.assign(state, { me: b.me, permissions: b.permissions, settings: b.settings, enums: b.enums, lookups: b.lookups, onboardingStages: b.onboardingStages, permissionCatalog: b.permissionCatalog });
-    applyBranding(b.settings);
+    const b = await api('app.bootstrap', {}, { onFresh: (nb) => {
+      // Newer profile, permissions, branding or lists arrived after an instant start.
+      const shellChanged = JSON.stringify([nb.me, nb.permissions, nb.settings]) !== JSON.stringify([state.me, state.permissions, state.settings]);
+      useBootstrap(nb);
+      if (nb.me.mustChangePassword) return showPasswordChange(true);
+      if (shellChanged && shell && !document.querySelector('.drawer.open')) rebuildShell();
+    } });
+    useBootstrap(b);
     if (b.me.mustChangePassword) return showPasswordChange(true);
     buildShell();
     route();

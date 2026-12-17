@@ -34,6 +34,7 @@ function makeSheet(name) {
           return range;
         },
         setValue(v) { return range.setValues([[v]]); },
+        getValue() { apiCalls++; return ((grid[r - 1] || [])[c - 1]) ?? ''; },
         getValues() {
           apiCalls++;
           const out = [];
@@ -53,7 +54,18 @@ const book = {
   getSheetByName: (n) => sheets[n] || null,
   insertSheet: (n) => (sheets[n] = makeSheet(n)),
 };
+const cacheStore = new Map();
+let cacheCalls = 0;
+const scriptCache = {
+  get: (k) => { cacheCalls++; return cacheStore.has(k) ? cacheStore.get(k) : null; },
+  getAll: (keys) => { cacheCalls++; const o = {}; keys.forEach((k) => { if (cacheStore.has(k)) o[k] = cacheStore.get(k); }); return o; },
+  put: (k, v) => { cacheCalls++; assert.ok(v.length <= 100000, 'cache value too large'); cacheStore.set(k, v); },
+  putAll: (o) => { cacheCalls++; Object.entries(o).forEach(([k, v]) => { assert.ok(v.length <= 100000, 'cache value too large'); cacheStore.set(k, v); }); },
+  remove: (k) => { cacheCalls++; cacheStore.delete(k); },
+  removeAll: (keys) => { cacheCalls++; keys.forEach((k) => cacheStore.delete(k)); },
+};
 const globals = {
+  CacheService: { getScriptCache: () => scriptCache },
   SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, flush() {}, getUi() { throw new Error('no ui'); } },
   PropertiesService: { getScriptProperties: () => ({ getProperty: () => null }) },
   LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
@@ -68,7 +80,7 @@ const globals = {
 };
 const code = fs.readFileSync(path.join(__dirname, '..', 'backend', 'Core.gs'), 'utf8') + '\n' +
   fs.readFileSync(path.join(__dirname, '..', 'backend', 'Code.gs'), 'utf8') +
-  '\nreturn { doPost, doGet, setup, loadSampleData, dailyMaintenance, resetAdminPassword };';
+  '\nreturn { doPost, doGet, setup, loadSampleData, dailyMaintenance, resetAdminPassword, onEdit, keepWarm, refreshCache };';
 const api = new Function(...Object.keys(globals), code)(...Object.values(globals));
 
 const post = (action, data, token) => JSON.parse(api.doPost({ postData: { contents: JSON.stringify({ action, data, token }) } }).text);
@@ -118,6 +130,53 @@ const inv = post('billing.createInvoice', { subscriberId: sub.id }, token).data;
 r = post('billing.recordPayment', { subscriberId: sub.id, invoiceId: inv.id, amount: inv.total, method: 'Cash' }, token);
 assert.ok(r.ok, r.error);
 assert.strictEqual(post('records.get', { entity: 'invoices', id: inv.id }, token).data.status, 'Paid');
+
+// ---- Cache: reads skip the spreadsheet once warm ----
+api.keepWarm();
+apiCalls = 0;
+r = post('dashboard.stats', {}, token);
+assert.ok(r.ok, r.error);
+assert.strictEqual(apiCalls, 0, 'a warm read should not touch the spreadsheet');
+r = post('records.list', { entity: 'subscribers', pageSize: 25 }, token);
+assert.strictEqual(apiCalls, 0, 'a warm list should not touch the spreadsheet');
+console.log('Warm reads: 0 Sheets API calls.');
+
+// Warm write: only small verification reads plus the writes themselves.
+apiCalls = 0;
+const sub2 = post('records.list', { entity: 'subscribers', filters: { status: 'Active' }, pageSize: 2 }, token).data.rows[1];
+r = post('records.create', { entity: 'tickets', data: { subscriberId: sub2.id, category: 'Other', subject: 'Cache test' } }, token);
+assert.ok(r.ok, r.error);
+console.log('Warm complaint create used ' + apiCalls + ' Sheets API calls.');
+assert.ok(apiCalls < 15);
+assert.strictEqual(post('records.get', { entity: 'tickets', id: r.data.id }, token).data.subject, 'Cache test');
+
+// A hand edit that onEdit cannot see (e.g. sorting): the write must detect it and redo from the sheet.
+const tk = sheets.Tickets.grid;
+const hdr = tk[0], body = tk.slice(1).filter((row) => row.some((v) => v !== ''));
+body.reverse();
+tk.splice(1, tk.length - 1, ...body);
+const target = post('records.list', { entity: 'tickets', q: 'Cache test' }, token).data.rows[0];
+r = post('records.update', { entity: 'tickets', id: target.id, data: { priority: 'Low' } }, token);
+assert.ok(r.ok, r.error);
+const rowNow = sheets.Tickets.grid.find((row) => row[0] === target.id);
+assert.strictEqual(rowNow[hdr.indexOf('priority')], 'Low', 'update landed on the right row after a manual sort');
+assert.strictEqual(sheets.Tickets.grid.filter((row) => row[0] === target.id).length, 1, 'no duplicate rows');
+assert.strictEqual(sheets.Tickets.grid.slice(1).filter((row) => row[0]).length, body.length, 'no rows lost');
+
+// A hand-typed row appended at the bottom is not overwritten by the next append.
+const extraRow = hdr.map((h) => (h === 'id' ? 'TIC-MANUAL' : h === 'subject' ? 'Typed by hand' : ''));
+sheets.Tickets.grid.push(extraRow);
+r = post('records.create', { entity: 'tickets', data: { subscriberId: sub2.id, category: 'Other', subject: 'After manual row' } }, token);
+assert.ok(r.ok, r.error);
+assert.ok(sheets.Tickets.grid.some((row) => row[0] === 'TIC-MANUAL'), 'manual row kept');
+assert.ok(sheets.Tickets.grid.some((row) => row[0] === r.data.id), 'new row written');
+
+// onEdit drops the table from the cache, so reads see hand edits.
+const setRow = sheets.Settings.grid.findIndex((row) => row[0] === 'companyName');
+sheets.Settings.grid[setRow][1] = 'Edited In Sheet';
+api.onEdit({ range: { getSheet: () => ({ getName: () => 'Settings' }) } });
+assert.strictEqual(post('public.branding', {}).data.companyName, 'Edited In Sheet');
+console.log('Cache safety checks passed.');
 
 api.dailyMaintenance();
 api.resetAdminPassword();
