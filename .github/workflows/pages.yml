@@ -1,0 +1,48 @@
+# Tests the CRM, then publishes the frontend/ folder to GitHub Pages on every push to main.
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Frontend copy of the core matches the backend
+        run: cmp backend/Core.gs frontend/js/crm-core.js || (echo "Run tools/sync-core.sh and commit." && exit 1)
+      - name: Business logic tests
+        run: node tools/test-core.js
+      - name: Google Sheets adapter tests
+        run: node tools/test-sheets-adapter.js
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend
+      - id: deployment
+        uses: actions/deploy-pages@v4
