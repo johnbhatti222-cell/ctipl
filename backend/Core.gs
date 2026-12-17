@@ -13,6 +13,10 @@
  *   platform.storage.writeRow(name, rowIndex, values)   (rowIndex is 0-based, header excluded)
  *   platform.storage.deleteRow(name, rowIndex)
  *   platform.sha256Hex(text)   platform.uuid()   platform.withLock(fn)
+ * Optional, supplied by the multi-company host (Tenancy.gs):
+ *   platform.authenticate(token) -> { user, perms } for a platform-owner token, or null
+ *   platform.limits()            -> { maxUsers, maxSubscribers }  (0 = no limit)
+ *   platform.companyInfo()       -> { code, name, expiresOn, maxUsers, maxSubscribers }
  */
 var CRM_VERSION = '1.0.0';
 
@@ -323,11 +327,25 @@ function createCRM(platform) {
 
   function authenticate(token) {
     if (!token) fail('Please sign in.', 'AUTH');
+    var ext = platform.authenticate ? platform.authenticate(token) : null;
+    if (ext) return { user: ext.user, perms: ext.perms, token: token, session: null, external: true };
     var s = find('Sessions', token);
     if (!s || s.expiresAt < nowIso()) fail('Your session has expired. Please sign in again.', 'AUTH');
     var user = find('Users', s.userId);
     if (!user || user.status !== 'Active') fail('This account is disabled.', 'AUTH');
     return { user: user, perms: permsFor(user), token: token, session: s };
+  }
+  /* Plan limits set by the platform owner for this company (0 = no limit). */
+  function limits() { var l = platform.limits ? platform.limits() : null; return { maxUsers: Number(l && l.maxUsers) || 0, maxSubscribers: Number(l && l.maxSubscribers) || 0 }; }
+  function activeUserCount() { return all('Users').filter(function (u) { return u.status === 'Active'; }).length; }
+  function countedSubscribers() { return all('Subscribers').filter(function (s) { return s.status !== 'Cancelled' && s.status !== 'Disconnected'; }).length; }
+  function checkUserLimit() {
+    var max = limits().maxUsers;
+    if (max && activeUserCount() >= max) fail('Your plan allows ' + max + ' active users. Disable a user first, or ask your CRM provider to raise the limit.', 'LIMIT');
+  }
+  function checkSubscriberLimit() {
+    var max = limits().maxSubscribers;
+    if (max && countedSubscribers() >= max) fail('Your plan allows ' + max + ' subscribers. Ask your CRM provider to raise the limit.', 'LIMIT');
   }
   function userSummary(user) {
     var role = find('Roles', user.roleId);
@@ -396,9 +414,10 @@ function createCRM(platform) {
   });
 
   /* ---------- session ---------- */
-  action('auth.logout', {}, function (d, ctx) { remove('Sessions', ctx.token); return true; });
+  action('auth.logout', {}, function (d, ctx) { if (ctx.session) remove('Sessions', ctx.token); return true; });
 
   action('auth.changePassword', { write: true }, function (d, ctx) {
+    if (ctx.external) fail('Change the platform owner password in the owner console.');
     var u = ctx.user;
     if (hashPassword(String(d.currentPassword || ''), u.salt) !== u.passwordHash) fail('Your current password is not correct.');
     if (d.currentPassword === d.newPassword) fail('Choose a password you have not used just now.');
@@ -413,9 +432,16 @@ function createCRM(platform) {
     return {
       version: CRM_VERSION, me: userSummary(ctx.user), permissions: ctx.perms, settings: s,
       enums: ENUMS, onboardingStages: ONBOARDING_STAGES, permissionCatalog: PERMISSIONS,
-      lookups: lookups()
+      lookups: lookups(), company: companyInfo(), platformOwner: !!ctx.external
     };
   });
+  function companyInfo() {
+    var c = platform.companyInfo ? platform.companyInfo() : null;
+    if (!c) return null;
+    var l = limits();
+    return { code: c.code, name: c.name, expiresOn: c.expiresOn || '', maxUsers: l.maxUsers, maxSubscribers: l.maxSubscribers,
+      users: activeUserCount(), subscribers: countedSubscribers() };
+  }
   function lookups() {
     return {
       plans: all('Plans').map(function (p) { return { id: p.id, name: p.name, price: p.price, validityDays: p.validityDays, status: p.status, connectionType: p.connectionType, speedDown: p.speedDown }; }),
@@ -596,7 +622,7 @@ function createCRM(platform) {
     }
   };
   function slaHours(priority) { return settingNum('sla' + (priority || 'Medium')) || 24; }
-  function userName(id) { var u = find('Users', id); return u ? u.fullName : 'unknown user'; }
+  function userName(id) { if (id === 'OWNER') return 'Platform owner'; var u = find('Users', id); return u ? u.fullName : 'unknown user'; }
   function systemComment(ticketId, ctx, text) {
     insert('TicketComments', { ticketId: ticketId, userId: ctx.user.id, comment: text, internal: true, system: true, createdAt: nowIso() });
   }
@@ -608,6 +634,7 @@ function createCRM(platform) {
     var o = pick(data, writableFields(e));
     if (HOOKS[entity] && HOOKS[entity].beforeCreate) HOOKS[entity].beforeCreate(o, ctx);
     validate(entity, o, true);
+    if (e.table === 'Subscribers') checkSubscriberLimit();
     if (e.number) o[e.number[0]] = nextNumber(e.number[0], e.number[1]);
     if (SCHEMA[e.table].some(function (f) { return f.name === 'createdBy'; })) o.createdBy = ctx.user.id;
     var row = insert(e.table, o);
@@ -1145,6 +1172,7 @@ function createCRM(platform) {
     if (!o.roleId) fail('Choose a role.');
     validateUser(o);
     if (all('Users').some(function (u) { return lc(u.username) === o.username; })) fail('That username is taken.');
+    if (o.status === 'Active') checkUserLimit();
     checkPasswordPolicy(d.password);
     var u = insert('Users', o);
     setPassword(u.id, d.password, true);
@@ -1157,6 +1185,7 @@ function createCRM(platform) {
     var p = pick(d.data || {}, ['fullName', 'email', 'phone', 'roleId', 'status']);
     validateUser(p);
     if (d.id === ctx.user.id && (p.status === 'Disabled' || (p.roleId && p.roleId !== old.roleId))) fail('You cannot disable your own account or change your own role.');
+    if (p.status === 'Active' && old.status !== 'Active') checkUserLimit();
     if (old.roleId === 'ROL-ADMIN' && ((p.roleId && p.roleId !== 'ROL-ADMIN') || p.status === 'Disabled')) {
       var admins = all('Users').filter(function (u) { return u.roleId === 'ROL-ADMIN' && u.status === 'Active'; });
       if (admins.length <= 1) fail('Keep at least one active Super Admin.');
@@ -1454,6 +1483,7 @@ function createCRM(platform) {
       // Writes inside withLock are all-or-nothing on Sheets: an error discards them,
       // unless the error is marked commit (for example a failed login attempt counter).
       var run = function () {
+        cache = {}; settingsCache = null; // the platform may re-run this after a stale read
         try {
           var ctx = a.pub ? null : authenticate(req.token);
           if (ctx && ctx.user.mustChangePassword && ['auth.changePassword', 'auth.logout', 'app.bootstrap'].indexOf(req.action) < 0) {
@@ -1478,6 +1508,11 @@ function createCRM(platform) {
 
   return {
     handle: handle, bootstrap: bootstrap, seedSample: seedSample, ensureSchema: ensureSchema,
+    usage: function () {
+      cache = {}; settingsCache = null;
+      var s = getSettings();
+      return { users: activeUserCount(), subscribers: countedSubscribers(), companyName: s.companyName };
+    },
     runMaintenance: function () {
       return platform.withLock(function () {
         cache = {}; settingsCache = null;
