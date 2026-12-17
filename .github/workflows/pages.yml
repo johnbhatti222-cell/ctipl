@@ -24,10 +24,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Frontend copy of the core matches the backend
-        run: cmp backend/Core.gs frontend/js/crm-core.js || (echo "Run tools/sync-core.sh and commit." && exit 1)
+      - name: Frontend copies of the shared logic match the backend
+        run: |
+          cmp backend/Core.gs frontend/js/crm-core.js || (echo "Run tools/sync-core.sh and commit." && exit 1)
+          cmp backend/Tenancy.gs frontend/js/crm-tenancy.js || (echo "Run tools/sync-core.sh and commit." && exit 1)
       - name: Business logic tests
         run: node tools/test-core.js
+      - name: Multi-company tests
+        run: node tools/test-tenancy.js
       - name: Google Sheets adapter tests
         run: node tools/test-sheets-adapter.js
 

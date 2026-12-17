@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <title>Opening the CRM…</title>
-  <meta http-equiv="refresh" content="0; url=frontend/">
+  <!-- Keeps ?c=<company code> so each company's link opens its own branded sign-in page. -->
+  <script>location.replace('frontend/' + location.search + location.hash);</script>
+  <noscript><meta http-equiv="refresh" content="0; url=frontend/"></noscript>
 </head>
 <body>
   <p><a href="frontend/">Open the CRM</a></p>

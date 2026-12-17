@@ -49,11 +49,22 @@ function makeSheet(name) {
   };
   return sheet;
 }
-const sheets = {};
-const book = {
-  getSheetByName: (n) => sheets[n] || null,
-  insertSheet: (n) => (sheets[n] = makeSheet(n)),
-};
+function makeBook(id, first) {
+  const tabs = {};
+  if (first) tabs[first] = makeSheet(first);
+  const b = {
+    id, tabs,
+    getId: () => id,
+    getSheets: () => Object.values(tabs),
+    getSheetByName: (n) => tabs[n] || null,
+    insertSheet: (n) => (tabs[n] = makeSheet(n)),
+  };
+  return b;
+}
+const book = makeBook('MAIN');
+const sheets = book.tabs;
+const books = { MAIN: book };
+let booksCreated = 0;
 const cacheStore = new Map();
 let cacheCalls = 0;
 const scriptCache = {
@@ -66,7 +77,18 @@ const scriptCache = {
 };
 const globals = {
   CacheService: { getScriptCache: () => scriptCache },
-  SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, flush() {}, getUi() { throw new Error('no ui'); } },
+  SpreadsheetApp: {
+    getActiveSpreadsheet: () => book,
+    openById: (id) => { if (!books[id]) throw new Error('no spreadsheet ' + id); return books[id]; },
+    create: (title) => {
+      const id = 'BOOK' + (++booksCreated);
+      const b = makeBook(id, 'Sheet1');
+      b.title = title;
+      b.tabs.Sheet1.setName = (n) => { b.tabs[n] = b.tabs.Sheet1; delete b.tabs.Sheet1; };
+      return (books[id] = b);
+    },
+    flush() {}, getUi() { throw new Error('no ui'); },
+  },
   PropertiesService: { getScriptProperties: () => ({ getProperty: () => null }) },
   LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
   Utilities: {
@@ -79,11 +101,12 @@ const globals = {
   ScriptApp: {},
 };
 const code = fs.readFileSync(path.join(__dirname, '..', 'backend', 'Core.gs'), 'utf8') + '\n' +
+  fs.readFileSync(path.join(__dirname, '..', 'backend', 'Tenancy.gs'), 'utf8') + '\n' +
   fs.readFileSync(path.join(__dirname, '..', 'backend', 'Code.gs'), 'utf8') +
-  '\nreturn { doPost, doGet, setup, loadSampleData, dailyMaintenance, resetAdminPassword, onEdit, keepWarm, refreshCache };';
+  '\nreturn { doPost, doGet, setup, loadSampleData, dailyMaintenance, resetAdminPassword, resetOwnerPassword, onEdit, keepWarm, refreshCache };';
 const api = new Function(...Object.keys(globals), code)(...Object.values(globals));
 
-const post = (action, data, token) => JSON.parse(api.doPost({ postData: { contents: JSON.stringify({ action, data, token }) } }).text);
+const post = (action, data, token, company) => JSON.parse(api.doPost({ postData: { contents: JSON.stringify({ action, data, token, company }) } }).text);
 
 api.setup();
 assert.ok(sheets.Users && sheets.Subscribers && sheets.AuditLog, 'sheets created');
@@ -177,6 +200,48 @@ sheets.Settings.grid[setRow][1] = 'Edited In Sheet';
 api.onEdit({ range: { getSheet: () => ({ getName: () => 'Settings' }) } });
 assert.strictEqual(post('public.branding', {}).data.companyName, 'Edited In Sheet');
 console.log('Cache safety checks passed.');
+
+// ---- Multiple companies ----
+assert.ok(sheets._Companies && sheets._Owners, 'registry sheets created by setup');
+let o = post('owner.login', { username: 'owner', password: 'ChangeMe123' });
+assert.ok(o.ok && o.data.mustChangePassword, o.error);
+assert.ok(post('owner.changePassword', { currentPassword: 'ChangeMe123', newPassword: 'Owner1234' }, o.data.token).ok);
+const ot = o.data.token;
+r = post('owner.companies.create', { name: 'Skyline Fiber', code: 'skyline', adminPassword: 'Sky12345', primaryColor: '#1D4ED8', maxUsers: 5 }, ot);
+assert.ok(r.ok, r.error);
+assert.strictEqual(booksCreated, 1, 'one spreadsheet per new company');
+const sky = books.BOOK1;
+assert.strictEqual(sky.title, 'Skyline Fiber — CRM');
+assert.ok(sky.tabs.Settings && sky.tabs.Users && sky.tabs.Subscribers && !sky.tabs.Sheet1, 'company spreadsheet has the CRM tables');
+assert.ok(!sky.tabs._Companies, 'registry stays in the main spreadsheet');
+assert.strictEqual(sky.tabs.Users.getLastRow(), 2, 'company starts with its own admin only');
+assert.strictEqual(post('public.branding', {}, null, 'skyline').data.primaryColor, '#1D4ED8');
+assert.notStrictEqual(post('public.branding', {}).data.primaryColor, '#1D4ED8');
+const st = post('auth.login', { username: 'admin', password: 'Sky12345' }, null, 'skyline');
+assert.ok(st.ok, st.error);
+assert.strictEqual(post('auth.login', { username: 'admin', password: 'Sky12345' }).ok, false, 'Skyline password does not open the main company');
+const mainSubs = sheets.Subscribers.getLastRow();
+assert.ok(post('auth.changePassword', { currentPassword: 'Sky12345', newPassword: 'Sky123456' }, st.data.token, 'skyline').ok);
+r = post('records.create', { entity: 'leads', data: { name: 'Skyline lead', phone: '9111111111' } }, st.data.token, 'skyline');
+assert.ok(r.ok, r.error);
+assert.strictEqual(sky.tabs.Leads.getLastRow(), 2, 'lead written to the company spreadsheet');
+assert.ok(!sheets.Leads.grid.some((row) => row[0] === r.data.id), 'nothing written to the main spreadsheet');
+assert.strictEqual(sheets.Subscribers.getLastRow(), mainSubs);
+const list = post('owner.companies.list', {}, ot);
+assert.ok(list.ok, list.error);
+assert.deepStrictEqual(list.data.map((c) => c.code).sort(), ['main', 'skyline']);
+api.keepWarm();
+apiCalls = 0;
+assert.ok(post('records.list', { entity: 'leads' }, st.data.token, 'skyline').ok);
+assert.strictEqual(apiCalls, 0, 'warm company reads skip the spreadsheet');
+// A hand edit in a company spreadsheet shows after "Refresh data" in the owner console.
+const skyName = sky.tabs.Settings.grid.findIndex((row) => row[0] === 'tagline');
+sky.tabs.Settings.grid[skyName][1] = 'Typed in the sheet';
+assert.ok(post('owner.companies.refreshCache', { id: r.ok && list.data.find((c) => c.code === 'skyline').id }, ot).ok);
+assert.strictEqual(post('public.branding', {}, null, 'skyline').data.tagline, 'Typed in the sheet');
+api.resetOwnerPassword();
+assert.ok(post('owner.login', { username: 'owner', password: 'ChangeMe123' }).ok, 'owner password reset works');
+console.log('Multi-company spreadsheet checks passed.');
 
 api.dailyMaintenance();
 api.resetAdminPassword();

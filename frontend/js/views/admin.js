@@ -44,7 +44,7 @@ export async function usersView(main) {
   };
   const users = await api('users.list', {});
   clear(main,
-    pageHeader('Users', 'People who can sign in. Their role decides what they can see and do.', button('Add user', () => openUser(null), 'primary')),
+    pageHeader('Users', planLine(users) || 'People who can sign in. Their role decides what they can see and do.', button('Add user', () => openUser(null), 'primary')),
     h('section', { class: 'panel' }, dataTable({
       rows: users, onRowClick: openUser,
       columns: [
@@ -54,6 +54,14 @@ export async function usersView(main) {
         { key: 'lastLogin', label: 'Last sign-in', render: (u) => u.lastLogin ? dateTime(u.lastLogin) : 'Never' },
       ],
     })));
+}
+
+/* The plan limit set by the CRM provider, if any. */
+function planLine(users) {
+  const c = state.company;
+  if (!c || !c.maxUsers) return '';
+  const active = users.filter((u) => u.status === 'Active').length;
+  return `${active} of ${c.maxUsers} active users allowed by your plan${c.maxSubscribers ? `, and up to ${c.maxSubscribers} subscribers` : ''}. Disabled users do not count.`;
 }
 
 /* ---------- roles ---------- */

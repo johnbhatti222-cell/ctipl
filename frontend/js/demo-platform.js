@@ -1,4 +1,5 @@
-/* Demo mode: runs the CRM core (crm-core.js) in the browser with localStorage as the database.
+/* Demo mode: runs the CRM core (crm-core.js) and the multi-company host (crm-tenancy.js) in the
+ * browser with localStorage as the database.
  * Used automatically when config.js has no apiUrl. Nothing leaves the browser. */
 (function () {
   'use strict';
@@ -44,66 +45,110 @@
     return H.map(function (x) { return ('00000000' + (x >>> 0).toString(16)).slice(-8); }).join('');
   }
 
-  var tables = {};
-  function save(name) { try { localStorage.setItem(PREFIX + name, JSON.stringify(tables[name])); } catch (e) { console.warn('Demo storage is full', e); } }
-  function get(name) {
-    if (!tables[name]) {
-      var raw = localStorage.getItem(PREFIX + name);
-      tables[name] = raw ? JSON.parse(raw) : { headers: [], rows: [] };
-    }
-    return tables[name];
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
   }
-  var dirty = {};
-  var platform = {
-    storage: {
-      ensureTable: function (name, headers) {
-        var t = get(name);
-        headers.forEach(function (h) { if (t.headers.indexOf(h) < 0) t.headers.push(h); });
-        save(name);
-      },
-      readTable: function (name) { var t = get(name); return { headers: t.headers.slice(), rows: t.rows.map(function (r) { return r.slice(); }) }; },
-      appendRow: function (name, v) { get(name).rows.push(v.slice()); dirty[name] = 1; },
-      writeRow: function (name, i, v) { get(name).rows[i] = v.slice(); dirty[name] = 1; },
-      deleteRow: function (name, i) { get(name).rows.splice(i, 1); dirty[name] = 1; }
-    },
-    sha256Hex: sha256Hex,
-    uuid: function () {
-      if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
-      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
-    },
-    withLock: function (fn) {
-      // Mirror the Sheets backend: a failed request leaves storage unchanged.
-      var snapshot = JSON.stringify(tables);
-      try {
-        var out = fn();
-        Object.keys(dirty).forEach(save);
-        dirty = {};
-        return out;
-      } catch (e) {
-        tables = JSON.parse(snapshot); dirty = {};
-        throw e;
-      }
-    }
-  };
 
-  var crm = null;
-  function start() {
-    crm = createCRM(platform);
-    if (!localStorage.getItem(PREFIX + 'ready')) {
-      crm.bootstrap('Admin1234');
-      // Demo convenience: skip the forced first-login password change for the admin.
-      var u = get('Users'), col = u.headers.indexOf('mustChangePassword');
-      u.rows.forEach(function (r) { r[col] = 'false'; });
-      save('Users');
-      crm.seedSample();
-      localStorage.setItem(PREFIX + 'ready', '1');
+  /* One store per company, like one spreadsheet per company on the real backend.
+   * The main store (prefix ispcrm.demo.) also holds the company registry. */
+  var stores = {};
+  function makeStore(storeId) {
+    var prefix = PREFIX + (storeId ? 's.' + storeId + '.' : '');
+    var tables = {}, dirty = {};
+    function save(name) { try { localStorage.setItem(prefix + name, JSON.stringify(tables[name])); } catch (e) { console.warn('Demo storage is full', e); } }
+    function get(name) {
+      if (!tables[name]) {
+        var raw = localStorage.getItem(prefix + name);
+        tables[name] = raw ? JSON.parse(raw) : { headers: [], rows: [] };
+      }
+      return tables[name];
     }
-    return crm;
+    return {
+      get: get, save: save,
+      fresh: function () { tables = {}; dirty = {}; },   // re-read from localStorage (other tabs may have written)
+      storage: {
+        ensureTable: function (name, headers) {
+          var t = get(name);
+          headers.forEach(function (h) { if (t.headers.indexOf(h) < 0) t.headers.push(h); });
+          save(name);
+        },
+        readTable: function (name) { var t = get(name); return { headers: t.headers.slice(), rows: t.rows.map(function (r) { return r.slice(); }) }; },
+        appendRow: function (name, v) { get(name).rows.push(v.slice()); dirty[name] = 1; },
+        writeRow: function (name, i, v) { get(name).rows[i] = v.slice(); dirty[name] = 1; },
+        deleteRow: function (name, i) { get(name).rows.splice(i, 1); dirty[name] = 1; }
+      },
+      sha256Hex: sha256Hex,
+      uuid: uuid,
+      withLock: function (fn) {
+        // Mirror the Sheets backend: a failed request leaves storage unchanged.
+        var snapshot = JSON.stringify(tables);
+        try {
+          var out = fn();
+          Object.keys(dirty).forEach(save);
+          dirty = {};
+          return out;
+        } catch (e) {
+          tables = JSON.parse(snapshot); dirty = {};
+          throw e;
+        }
+      }
+    };
+  }
+  function store(id) { id = id || ''; return stores[id] || (stores[id] = makeStore(id)); }
+  function clearMustChange(st) {
+    var u = st.get('Users'), col = u.headers.indexOf('mustChangePassword');
+    u.rows.forEach(function (r) { r[col] = 'false'; });
+    st.save('Users');
+  }
+
+  var host = null;
+  function makeHost() {
+    return createHost({
+      registry: store(''),
+      openStore: store,
+      createStore: function () { return uuid().slice(0, 8); },
+      createCRM: createCRM
+    });
+  }
+  function start() {
+    if (!localStorage.getItem(PREFIX + 'ready.v2')) {
+      Object.keys(localStorage).filter(function (k) { return k.indexOf(PREFIX) === 0; }).forEach(function (k) { localStorage.removeItem(k); });
+      stores = {};
+      host = makeHost();
+      var main = createCRM(store(''));
+      main.bootstrap('Admin1234');
+      clearMustChange(store(''));            // demo convenience: no forced first password change
+      main.seedSample();
+      host.ensureRegistry();
+      host.ensureOwner('Owner1234');
+      var o = store('').get('_Owners'), mc = o.headers.indexOf('mustChangePassword');
+      o.rows.forEach(function (r) { r[mc] = 'false'; });
+      store('').save('_Owners');
+      // A second company with its own branding, to show multi-company use.
+      var t = host.handle({ action: 'owner.login', data: { username: 'owner', password: 'Owner1234' } }).data.token;
+      var c = host.handle({ action: 'owner.companies.create', token: t, data: {
+        name: 'Skyline Fiber', code: 'skyline', adminPassword: 'Admin1234', tagline: 'Fibre to every home',
+        primaryColor: '#1D4ED8', accentColor: '#F59E0B', maxUsers: 10, maxSubscribers: 500 } });
+      if (c.ok) {
+        var reg = store('').get('_Companies'), h = reg.headers;
+        var row = reg.rows.filter(function (r) { return r[h.indexOf('code')] === 'skyline'; })[0];
+        if (row) clearMustChange(store(row[h.indexOf('storeId')]));
+      }
+      host.handle({ action: 'owner.logout', token: t });
+      localStorage.setItem(PREFIX + 'ready.v2', '1');
+    }
+    return host || (host = makeHost());
   }
   function reset() {
     Object.keys(localStorage).filter(function (k) { return k.indexOf(PREFIX) === 0; }).forEach(function (k) { localStorage.removeItem(k); });
-    tables = {};
+    stores = {}; host = null;
     return start();
   }
-  window.CRMDemo = { start: start, reset: reset, sha256Hex: sha256Hex };
+  /* Each request starts from what is saved, so several open tabs stay in step. */
+  function handle(req) {
+    Object.keys(stores).forEach(function (k) { stores[k].fresh(); });
+    return start().handle(req);
+  }
+  window.CRMDemo = { start: start, reset: reset, handle: handle, sha256Hex: sha256Hex };
 })();
