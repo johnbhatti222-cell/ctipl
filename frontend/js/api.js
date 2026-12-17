@@ -4,7 +4,26 @@
 
 const config = window.CRM_CONFIG || {};
 export const DEMO = !config.apiUrl;
-const TOKEN_KEY = 'ispcrm.token';
+
+/* Which company this browser tab works for: ?c=<code> in the link, else the last one used here.
+ * No code means the main company. Each company keeps its own sign-in in this browser. */
+const COMPANY_KEY = 'ispcrm.company';
+export const COMPANY = (() => {
+  const fromUrl = new URLSearchParams(location.search).get('c');
+  if (fromUrl != null) {
+    const code = fromUrl.trim().toLowerCase();
+    try { if (code) localStorage.setItem(COMPANY_KEY, code); else localStorage.removeItem(COMPANY_KEY); } catch { /* storage unavailable */ }
+    return code;
+  }
+  try { return localStorage.getItem(COMPANY_KEY) || ''; } catch { return ''; }
+})();
+const TOKEN_KEY = COMPANY ? 'ispcrm.token:' + COMPANY : 'ispcrm.token';
+export function companyTokenKey(code) { return code ? 'ispcrm.token:' + code : 'ispcrm.token'; }
+/** Opens the sign-in page of another company (or the main one, with an empty code). */
+export function switchCompany(code) {
+  code = String(code || '').trim().toLowerCase();
+  location.href = location.pathname + '?c=' + encodeURIComponent(code);
+}
 
 export const state = {
   token: localStorage.getItem(TOKEN_KEY) || '',
@@ -26,7 +45,10 @@ function loadScript(src) {
   });
 }
 async function demo() {
-  if (!demoReady) demoReady = loadScript('js/crm-core.js').then(() => loadScript('js/demo-platform.js')).then(() => window.CRMDemo.start());
+  if (!demoReady) {
+    demoReady = loadScript('js/crm-core.js').then(() => loadScript('js/crm-tenancy.js'))
+      .then(() => loadScript('js/demo-platform.js')).then(() => window.CRMDemo.start());
+  }
   return demoReady;
 }
 
@@ -45,7 +67,7 @@ export function setToken(t) {
    Any write clears the copy, so what you just saved always shows. */
 const READS = new Set(['app.bootstrap', 'app.lookups', 'records.list', 'records.get', 'subscribers.get360', 'onboarding.board',
   'tickets.get', 'dashboard.stats', 'reports.run', 'users.list', 'roles.list', 'audit.list', 'billing.document', 'search']);
-const CACHE_KEY = 'ispcrm.cache';
+const CACHE_KEY = 'ispcrm.cache' + (COMPANY ? ':' + COMPANY : '');
 const FRESH_MS = 3000;            // younger than this: no background check
 const MAX_AGE_MS = 12 * 3600e3;   // older than this: not used at all
 const MAX_STORE = 2.5e6;          // characters kept in localStorage
@@ -124,11 +146,33 @@ export function prefetch(action, data = {}) {
 }
 
 async function call(action, data) {
+  const res = await send({ action, token: state.token, company: COMPANY, data });
+  if (!res.ok) {
+    if (res.code === 'AUTH' && action !== 'auth.login') { setToken(''); listeners.auth.forEach((f) => f(res.error)); }
+    if (res.code === 'PASSWORD_CHANGE') listeners.passwordChange.forEach((f) => f());
+    throw new ApiError(res.error, res.code);
+  }
+  return res.data;
+}
+
+/* ---------- owner console ---------- */
+const OWNER_KEY = 'ispcrm.ownerToken';
+export const owner = {
+  get token() { try { return localStorage.getItem(OWNER_KEY) || ''; } catch { return ''; } },
+  set token(t) { try { if (t) localStorage.setItem(OWNER_KEY, t); else localStorage.removeItem(OWNER_KEY); } catch { /* storage unavailable */ } },
+};
+/** Calls an owner.* action. Throws ApiError; code AUTH means sign in again. */
+export async function ownerApi(action, data = {}) {
+  const res = await send({ action, token: owner.token, data });
+  if (!res.ok) throw new ApiError(res.error, res.code);
+  return res.data;
+}
+
+async function send(body) {
   let res;
-  const body = { action, token: state.token, data };
   if (DEMO) {
-    const crm = await demo();
-    res = crm.handle(JSON.parse(JSON.stringify(body)));
+    await demo();
+    res = window.CRMDemo.handle(JSON.parse(JSON.stringify(body)));
   } else {
     let resp;
     try {
@@ -140,12 +184,7 @@ async function call(action, data) {
       throw new ApiError('The CRM server sent an unexpected reply. Check that the Apps Script web app is deployed with access set to "Anyone".', 'SERVER');
     }
   }
-  if (!res.ok) {
-    if (res.code === 'AUTH' && action !== 'auth.login') { setToken(''); listeners.auth.forEach((f) => f(res.error)); }
-    if (res.code === 'PASSWORD_CHANGE') listeners.passwordChange.forEach((f) => f());
-    throw new ApiError(res.error, res.code);
-  }
-  return res.data;
+  return res;
 }
 
 export async function resetDemo() {

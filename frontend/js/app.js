@@ -1,5 +1,5 @@
 // App shell: sign-in, branding, navigation, routing and global search.
-import { state, api, DEMO, setToken, on, resetDemo, setRefresher, recordReads } from './api.js';
+import { state, api, DEMO, COMPANY, setToken, on, resetDemo, setRefresher, recordReads, switchCompany } from './api.js';
 import { h, clear, toast, errorToast, busy, button, form, closeDrawer, loading, emptyState } from './ui.js';
 import { dashboardView } from './views/dashboard.js';
 import { subscribersView, subscriberDetailView } from './views/subscribers.js';
@@ -42,11 +42,37 @@ export function brandMark(b, size = 'md') {
 }
 
 /* ---------- sign in ---------- */
+function companyPicker(message) {
+  // Shown when the link has no valid company code, or when someone chooses "Switch company".
+  const f = form([{ name: 'code', label: 'Company code', required: true, full: true, value: COMPANY, help: 'Your administrator gives you this code, or a link that includes it.' }], {});
+  const err = h('p', { class: 'form-alert', role: 'alert', hidden: !message }, message || '');
+  f.el.querySelector('button[type=submit]').remove();
+  f.el.append(h('div', { class: 'full' }, h('button', { type: 'submit', class: 'btn btn-primary btn-block' }, 'Continue')));
+  f.el.addEventListener('submit', (e) => { e.preventDefault(); if (f.validate()) switchCompany(f.values().code); });
+  applyBranding({});
+  clear(root, h('main', { class: 'login' },
+    h('section', { class: 'login-card' }, brandMark({ companyName: 'ISP CRM' }, 'lg'), h('h1', null, 'Which company do you work for?'), err, f.el,
+      COMPANY ? button('Go to the main company', () => switchCompany(''), 'ghost btn-block') : null),
+    DEMO ? demoCompanies() : null));
+}
+function demoCompanies() {
+  return h('div', { class: 'demo-help' },
+    h('p', null, h('strong', null, 'Demo companies. '), 'Each has its own staff, data and branding:'),
+    h('ul', { class: 'demo-list' },
+      h('li', null, h('a', { href: '?c=main' }, 'Demo Broadband'), ' (code main)'),
+      h('li', null, h('a', { href: '?c=skyline' }, 'Skyline Fiber'), ' (code skyline, sign in as admin / Admin1234)'),
+      h('li', null, h('a', { href: 'owner.html' }, 'Owner console'), ' (owner / Owner1234): add companies, set limits, open any company')));
+}
+
 async function showLogin(message) {
   closeDrawer();
   let branding = { companyName: 'ISP CRM' };
-  try { branding = await api('public.branding'); } catch (e) { message = message || e.message; }
+  try { branding = await api('public.branding'); } catch (e) {
+    if (e.code === 'COMPANY') return companyPicker(e.message);
+    message = message || e.message;
+  }
   applyBranding(branding);
+  if (branding.notice) message = message || branding.notice;
   const f = form([
     { name: 'username', label: 'Username', required: true, autocomplete: 'username', full: true },
     { name: 'password', label: 'Password', type: 'password', required: true, autocomplete: 'current-password', full: true },
@@ -69,7 +95,7 @@ async function showLogin(message) {
       submit.disabled = false; submit.textContent = 'Sign in';
     }
   });
-  const demoHelp = DEMO ? h('div', { class: 'demo-help' },
+  const demoHelp = DEMO && (!COMPANY || COMPANY === 'main') ? h('div', { class: 'demo-help' },
     h('p', null, h('strong', null, 'Demo mode. '), 'Data is stored only in this browser. Try signing in as different roles to see what each can do:'),
     h('table', { class: 'demo-users' }, h('tbody', null, [
       ['admin', 'Admin1234', 'Super Admin'], ['meera', 'Demo1234', 'Operations Manager'], ['arjun', 'Demo1234', 'Support Agent'],
@@ -77,9 +103,11 @@ async function showLogin(message) {
     ].map(([u, p, r]) => h('tr', null, h('td', null, h('button', { type: 'button', class: 'linklike', onClick: () => { f.set('username', u); f.set('password', p); submit.focus(); } }, u)), h('td', null, r))))),
     button('Reset demo data', async (e, btn) => { await busy(btn, async () => { await resetDemo(); toast('Demo data reset.'); }); }, 'ghost')) : null;
 
+  const switcher = h('p', { class: 'login-switch muted' }, 'Not with ', branding.companyName || 'this company', '? ',
+    h('button', { type: 'button', class: 'linklike', onClick: () => companyPicker() }, 'Switch company'));
   clear(root, h('main', { class: 'login' },
-    h('section', { class: 'login-card' }, brandMark(branding, 'lg'), h('h1', null, 'Sign in to the CRM'), err, f.el),
-    demoHelp));
+    h('section', { class: 'login-card' }, brandMark(branding, 'lg'), h('h1', null, 'Sign in to the CRM'), err, f.el, switcher),
+    demoHelp, DEMO ? demoCompanies() : null));
 }
 
 async function showPasswordChange(forced) {
@@ -172,9 +200,10 @@ function buildShell() {
     h('summary', null, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(state.me.fullName)), h('span', { class: 'user-name' }, state.me.fullName)),
     h('div', { class: 'user-pop' },
       h('p', null, h('strong', null, state.me.fullName), h('br'), h('span', { class: 'muted' }, state.me.roleName)),
-      button('Change password', () => showPasswordChange(false), 'ghost'),
+      state.platformOwner ? null : button('Change password', () => showPasswordChange(false), 'ghost'),
       button('Sign out', logout, 'ghost')));
   const main = h('main', { class: 'content', id: 'main', tabIndex: -1 });
+  const banner = companyBanner();
   shell = { main, nav };
   wirePrefetch(nav);
   idleStarted = false; prefetched.clear();
@@ -183,7 +212,19 @@ function buildShell() {
     h('div', { class: 'scrim-nav', onClick: () => document.body.classList.remove('nav-open') }),
     h('div', { class: 'workspace' },
       h('header', { class: 'topbar' }, menuBtn, h('div', { class: 'search-box' }, search, results), h('span', { class: 'spacer' }), user),
-      main)));
+      banner, main)));
+}
+/* Notices about this company's CRM plan, and a marker when the platform owner is looking in. */
+function companyBanner() {
+  const c = state.company;
+  const notes = [];
+  if (state.platformOwner) notes.push(h('span', null, h('strong', null, 'Platform owner view. '), 'You have full rights in ', c ? c.name || c.code : 'this company', '. Changes are recorded in its audit log as platform.owner.'));
+  if (c && c.expiresOn) {
+    const days = Math.round((new Date(c.expiresOn + 'T23:59:59') - new Date()) / 86400000);
+    if (days <= 14) notes.push(h('span', null, h('strong', null, days < 0 ? 'Subscription ended. ' : 'Subscription ending. '),
+      `This CRM subscription ${days < 0 ? 'ended' : 'ends'} on ${c.expiresOn}. Contact your CRM provider to renew.`));
+  }
+  return notes.length ? h('div', { class: 'company-banner', role: 'status' }, notes) : null;
 }
 function hitHref(x) {
   if (x.entity === 'subscribers') return '#/subscribers/' + x.id;
@@ -292,7 +333,8 @@ function wirePrefetch(nav) {
 /* ---------- start ---------- */
 export async function refreshLookups() { state.lookups = await api('app.lookups'); }
 function useBootstrap(b) {
-  Object.assign(state, { me: b.me, permissions: b.permissions, settings: b.settings, enums: b.enums, lookups: b.lookups, onboardingStages: b.onboardingStages, permissionCatalog: b.permissionCatalog });
+  Object.assign(state, { me: b.me, permissions: b.permissions, settings: b.settings, enums: b.enums, lookups: b.lookups, onboardingStages: b.onboardingStages, permissionCatalog: b.permissionCatalog,
+    company: b.company || null, platformOwner: !!b.platformOwner });
   applyBranding(b.settings);
 }
 async function start() {
@@ -301,7 +343,7 @@ async function start() {
   try {
     const b = await api('app.bootstrap', {}, { onFresh: (nb) => {
       // Newer profile, permissions, branding or lists arrived after an instant start.
-      const shellChanged = JSON.stringify([nb.me, nb.permissions, nb.settings]) !== JSON.stringify([state.me, state.permissions, state.settings]);
+      const shellChanged = JSON.stringify([nb.me, nb.permissions, nb.settings, nb.company && nb.company.expiresOn]) !== JSON.stringify([state.me, state.permissions, state.settings, state.company && state.company.expiresOn]);
       useBootstrap(nb);
       if (nb.me.mustChangePassword) return showPasswordChange(true);
       if (shellChanged && shell && !document.querySelector('.drawer.open')) rebuildShell();
