@@ -330,24 +330,31 @@ export function listView({ entity, columns, filters = [], toggles = [], onOpen, 
     });
   }, 'ghost') : null;
 
+  let seq = 0;
   async function load() {
+    const mine = ++seq;
     results.classList.add('is-loading');
     try {
-      const res = await api('records.list', { entity, q: st.q, filters: st.filters, sort: st.sort, dir: st.dir, page: st.page, pageSize });
-      clear(results, dataTable({
-        columns, rows: res.rows, onRowClick: onOpen, sort: st.sort, dir: st.dir,
-        onSort: (k, d) => { st.sort = k; st.dir = d; load(); },
-        empty: emptyState(st.q || Object.values(st.filters).some(Boolean) ? 'No matches. Try a different search or clear the filters.' : (emptyText || 'Nothing here yet.'), null, st.q ? null : emptyAction),
-      }));
-      const pages = Math.max(1, Math.ceil(res.total / res.pageSize));
-      clear(pager,
-        h('span', { class: 'muted' }, res.total ? `${(res.page - 1) * res.pageSize + 1}–${Math.min(res.total, res.page * res.pageSize)} of ${num(res.total)}` : ''),
-        pages > 1 ? h('div', { class: 'pager-btns' },
-          button('Previous', () => { st.page--; load(); }, 'ghost', { disabled: st.page <= 1 }),
-          h('span', { class: 'muted' }, `Page ${res.page} of ${pages}`),
-          button('Next', () => { st.page++; load(); }, 'ghost', { disabled: st.page >= pages })) : null);
-    } catch (e) { clear(results, emptyState('This list could not load.', e.message)); }
-    results.classList.remove('is-loading');
+      // A cached page shows at once; if the server has newer rows, the table redraws in place.
+      const res = await api('records.list', { entity, q: st.q, filters: st.filters, sort: st.sort, dir: st.dir, page: st.page, pageSize },
+        { onFresh: (fresh) => { if (mine === seq) draw(fresh); } });
+      if (mine === seq) draw(res);
+    } catch (e) { if (mine === seq) clear(results, emptyState('This list could not load.', e.message)); }
+    if (mine === seq) results.classList.remove('is-loading');
+  }
+  function draw(res) {
+    clear(results, dataTable({
+      columns, rows: res.rows, onRowClick: onOpen, sort: st.sort, dir: st.dir,
+      onSort: (k, d) => { st.sort = k; st.dir = d; load(); },
+      empty: emptyState(st.q || Object.values(st.filters).some(Boolean) ? 'No matches. Try a different search or clear the filters.' : (emptyText || 'Nothing here yet.'), null, st.q ? null : emptyAction),
+    }));
+    const pages = Math.max(1, Math.ceil(res.total / res.pageSize));
+    clear(pager,
+      h('span', { class: 'muted' }, res.total ? `${(res.page - 1) * res.pageSize + 1}–${Math.min(res.total, res.page * res.pageSize)} of ${num(res.total)}` : ''),
+      pages > 1 ? h('div', { class: 'pager-btns' },
+        button('Previous', () => { st.page--; load(); }, 'ghost', { disabled: st.page <= 1 }),
+        h('span', { class: 'muted' }, `Page ${res.page} of ${pages}`),
+        button('Next', () => { st.page++; load(); }, 'ghost', { disabled: st.page >= pages })) : null);
   }
   const el = h('section', { class: 'panel list-view' },
     h('div', { class: 'toolbar' }, search, filterEls, toggleEls, h('span', { class: 'spacer' }), exportBtn),

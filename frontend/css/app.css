@@ -438,3 +438,4 @@ tr.clickable:focus td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
   .panel { break-inside: avoid; border-color: #ccc; }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+.stage{display:contents}
